@@ -1,1 +1,8 @@
-[]
+[
+  {
+    "version": "33.0.3",
+    "isBeta": false,
+    "url": "https://github.com/Ku-Tadao/screenloop-obs/releases/download/33.0.3-1/OBS-33.0.3.zip",
+    "sha256": "1b607c23d6d963244d6a5c91d28f7ce43a1c5b2cee78b76cae82e0cdc6621e20"
+  }
+]
