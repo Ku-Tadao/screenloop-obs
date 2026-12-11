@@ -1,0 +1,254 @@
+diff --git a/cmake/windows/buildspec.cmake b/cmake/windows/buildspec.cmake
+index f2a58493c..a8b3b00a6 100644
+--- a/cmake/windows/buildspec.cmake
++++ b/cmake/windows/buildspec.cmake
+@@ -95,13 +95,13 @@ function(_check_dependencies_windows)
+     set(dependencies_list prebuilt)
+   else()
+     string(TOLOWER "${CMAKE_VS_PLATFORM_NAME}" arch)
+-    set(dependencies_list prebuilt qt6 cef)
++    set(dependencies_list prebuilt)
+   endif()
+   set(platform windows-${arch})
+ 
+   _check_dependencies(${dependencies_list})
+ 
+-  if(NOT CMAKE_VS_PLATFORM_NAME STREQUAL Win32)
++  if(FALSE) # ScreenLoop patch build: Qt is not downloaded
+     _handle_qt_cross_compile(${CMAKE_HOST_SYSTEM_PROCESSOR} DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.deps/${qt6_destination}")
+   endif()
+ endfunction()
+diff --git a/libobs/media-io/audio-io.h b/libobs/media-io/audio-io.h
+index 6f2d92745..8a171698e 100644
+--- a/libobs/media-io/audio-io.h
++++ b/libobs/media-io/audio-io.h
+@@ -25,7 +25,7 @@
+ extern "C" {
+ #endif
+ 
+-#define MAX_AUDIO_MIXES 6
++#define MAX_AUDIO_MIXES 24
+ #define MAX_AUDIO_CHANNELS 8
+ #define MAX_DEVICE_INPUT_CHANNELS 64
+ #define AUDIO_OUTPUT_FRAMES 1024
+diff --git a/libobs/obs-encoder.c b/libobs/obs-encoder.c
+index 403f01e2a..5ee539eca 100644
+--- a/libobs/obs-encoder.c
++++ b/libobs/obs-encoder.c
+@@ -773,6 +773,7 @@ void obs_encoder_shutdown(obs_encoder_t *encoder)
+ 		encoder->offset_usec = 0;
+ 		encoder->start_ts = 0;
+ 		encoder->frame_rate_divisor_counter = 0;
++		os_atomic_set_bool(&encoder->gpu_encode_failed, false);
+ 		maybe_clear_encoder_core_video_mix(encoder);
+ 
+ 		for (size_t i = 0; i < encoder->paired_encoders.num; i++) {
+@@ -1375,6 +1376,12 @@ void full_stop(struct obs_encoder *encoder)
+ 		pthread_mutex_lock(&encoder->outputs_mutex);
+ 		for (size_t i = 0; i < encoder->outputs.num; i++) {
+ 			struct obs_output *output = encoder->outputs.array[i];
++
++			/* force stopping an output that isn't running leaves its
++			 * stopping event unsignalled, which blocks its next start */
++			if (!obs_output_active(output))
++				continue;
++
+ 			obs_output_force_stop(output);
+ 
+ 			pthread_mutex_lock(&output->interleaved_mutex);
+@@ -1383,6 +1390,13 @@ void full_stop(struct obs_encoder *encoder)
+ 		}
+ 		pthread_mutex_unlock(&encoder->outputs_mutex);
+ 
++		/* stopping a texture encoder waits for the gpu encode thread, which
++		 * is this thread, so let the outputs stop it when they end capture */
++		if (gpu_encode_available(encoder)) {
++			os_atomic_set_bool(&encoder->gpu_encode_failed, true);
++			return;
++		}
++
+ 		pthread_mutex_lock(&encoder->callbacks_mutex);
+ 		da_free(encoder->callbacks);
+ 		pthread_mutex_unlock(&encoder->callbacks_mutex);
+diff --git a/libobs/obs-internal.h b/libobs/obs-internal.h
+index c326604a1..0a1284cdf 100644
+--- a/libobs/obs-internal.h
++++ b/libobs/obs-internal.h
+@@ -1397,6 +1397,9 @@ struct obs_encoder {
+ 	volatile bool paused;
+ 	bool initialized;
+ 
++	/* skipped by the gpu encode thread after a texture encode fails */
++	volatile bool gpu_encode_failed;
++
+ 	/* indicates ownership of the info.id buffer */
+ 	bool owns_info_id;
+ 
+diff --git a/libobs/obs-output.h b/libobs/obs-output.h
+index 8bfa07a9f..32bc620ee 100644
+--- a/libobs/obs-output.h
++++ b/libobs/obs-output.h
+@@ -33,7 +33,7 @@ extern "C" {
+ #define OBS_OUTPUT_MULTI_TRACK_VIDEO (1 << 6)
+ #define OBS_OUTPUT_MULTI_TRACK_AV (OBS_OUTPUT_MULTI_TRACK_AUDIO | OBS_OUTPUT_MULTI_TRACK_VIDEO)
+ 
+-#define MAX_OUTPUT_AUDIO_ENCODERS 6
++#define MAX_OUTPUT_AUDIO_ENCODERS 24
+ #define MAX_OUTPUT_VIDEO_ENCODERS 10
+ 
+ struct encoder_packet;
+diff --git a/libobs/obs-source.c b/libobs/obs-source.c
+index e01e2329c..c53a10841 100644
+--- a/libobs/obs-source.c
++++ b/libobs/obs-source.c
+@@ -258,7 +258,7 @@ static bool obs_source_init(struct obs_source *source)
+ 	obs_context_init_control(&source->context, source, (obs_destroy_cb)obs_source_destroy);
+ 
+ 	source->deinterlace_top_first = true;
+-	source->audio_mixers = 0xFF;
++	source->audio_mixers = 0xFFFFFFFF; /* ScreenLoop patch: all tracks, was 0xFF (first 8) */
+ 
+ 	source->private_settings = obs_data_create();
+ 	return true;
+diff --git a/libobs/obs-video-gpu-encode.c b/libobs/obs-video-gpu-encode.c
+index 283c8151e..72cca5ee5 100644
+--- a/libobs/obs-video-gpu-encode.c
++++ b/libobs/obs-video-gpu-encode.c
+@@ -90,6 +90,9 @@ static void *gpu_encode_thread(void *data)
+ 			pkt.timebase_den = encoder->timebase_den;
+ 			pkt.encoder = encoder;
+ 
++			if (os_atomic_load_bool(&encoder->gpu_encode_failed))
++				continue;
++
+ 			if (encoder->encoder_group && !encoder->start_ts) {
+ 				struct obs_encoder_group *group = encoder->encoder_group;
+ 				bool ready = false;
+diff --git a/libobs/obs-video.c b/libobs/obs-video.c
+index 13c22cbef..b49d5df5e 100644
+--- a/libobs/obs-video.c
++++ b/libobs/obs-video.c
+@@ -1194,6 +1194,8 @@ void *obs_graphics_thread(void *param)
+ #endif
+ 		;
+ 
++	execute_graphics_tasks();
++
+ #ifdef _WIN32
+ 	uninit_winrt_state(&winrt);
+ #endif
+diff --git a/libobs/obs.c b/libobs/obs.c
+index 0058e0c80..04817595b 100644
+--- a/libobs/obs.c
++++ b/libobs/obs.c
+@@ -697,8 +697,6 @@ static int obs_init_video(struct obs_video_info *ovi)
+ 	video->video_frame_interval_ns = util_mul_div64(1000000000ULL, ovi->fps_den, ovi->fps_num);
+ 	video->video_half_frame_interval_ns = util_mul_div64(500000000ULL, ovi->fps_den, ovi->fps_num);
+ 
+-	if (pthread_mutex_init(&video->task_mutex, NULL) < 0)
+-		return OBS_VIDEO_FAIL;
+ 	if (pthread_mutex_init(&video->encoder_group_mutex, NULL) < 0)
+ 		return OBS_VIDEO_FAIL;
+ 	if (pthread_mutex_init(&video->mixes_mutex, NULL) < 0)
+@@ -849,10 +847,6 @@ static void obs_free_video(void)
+ 
+ 	pthread_mutex_destroy(&obs->video.encoder_group_mutex);
+ 	pthread_mutex_init_value(&obs->video.encoder_group_mutex);
+-
+-	pthread_mutex_destroy(&obs->video.task_mutex);
+-	pthread_mutex_init_value(&obs->video.task_mutex);
+-	deque_free(&obs->video.tasks);
+ }
+ 
+ static void obs_free_graphics(void)
+@@ -1235,6 +1229,9 @@ static bool obs_init(const char *locale, const char *module_config_path, profile
+ 	pthread_mutex_init_value(&obs->video.encoder_group_mutex);
+ 	pthread_mutex_init_value(&obs->video.mixes_mutex);
+ 
++	if (pthread_mutex_init(&obs->video.task_mutex, NULL) != 0)
++		return false;
++
+ 	obs->name_store_owned = !store;
+ 	obs->name_store = store ? store : profiler_name_store_create();
+ 	if (!obs->name_store) {
+@@ -1441,6 +1438,8 @@ void obs_shutdown(void)
+ 	obs_free_audio();
+ 	obs_free_video();
+ 	os_task_queue_destroy(obs->destruction_task_thread);
++	deque_free(&obs->video.tasks);
++	pthread_mutex_destroy(&obs->video.task_mutex);
+ 	obs_free_hotkeys();
+ 	obs_free_graphics();
+ 	proc_handler_destroy(obs->procs);
+diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
+index 397b703cc..997b02839 100644
+--- a/plugins/CMakeLists.txt
++++ b/plugins/CMakeLists.txt
+@@ -43,33 +43,7 @@ macro(check_obs_websocket)
+ endmacro()
+ 
+ # Add plugins in alphabetical order to retain order in IDE projects
+-add_core_module(
+-    aja
+-    PLATFORMS WINDOWS MACOS LINUX
+-    WITH_MESSAGE
+-)
+-add_core_module(aja-output-ui PLATFORMS WINDOWS MACOS LINUX WITH_MESSAGE)
+ add_core_module(coreaudio-encoder PLATFORMS WINDOWS MACOS)
+-add_core_module(
+-    decklink
+-    PLATFORMS WINDOWS MACOS LINUX
+-    WITH_MESSAGE
+-)
+-add_core_module(
+-    decklink-captions
+-    PLATFORMS WINDOWS MACOS LINUX
+-    WITH_MESSAGE
+-)
+-add_core_module(
+-    decklink-output-ui
+-    PLATFORMS WINDOWS MACOS LINUX
+-    WITH_MESSAGE
+-)
+-add_core_module(
+-    frontend-tools
+-    PLATFORMS WINDOWS MACOS LINUX
+-    WITH_MESSAGE
+-)
+ add_core_module(image-source)
+ add_core_module(linux-alsa PLATFORMS LINUX FREEBSD OPENBSD)
+ add_core_module(linux-capture PLATFORMS LINUX FREEBSD OPENBSD)
+@@ -84,11 +58,9 @@ add_core_module(mac-videotoolbox PLATFORMS MACOS)
+ add_core_module(mac-virtualcam PLATFORMS MACOS)
+ add_core_module(nv-filters PLATFORMS WINDOWS)
+ 
+-check_obs_browser()
+ 
+ add_core_module(obs-ffmpeg)
+ add_core_module(obs-filters)
+-add_core_module(obs-libfdk)
+ add_core_module(obs-nvenc PLATFORMS WINDOWS LINUX)
+ add_core_module(obs-outputs)
+ add_core_module(
+@@ -98,14 +70,8 @@ add_core_module(
+ )
+ add_core_module(obs-text PLATFORMS WINDOWS)
+ add_core_module(obs-transitions)
+-add_core_module(
+-    obs-vst
+-    PLATFORMS WINDOWS MACOS LINUX
+-    WITH_MESSAGE
+-)
+ add_core_module(obs-webrtc)
+ 
+-check_obs_websocket()
+ 
+ add_core_module(obs-x264)
+ add_core_module(oss-audio PLATFORMS FREEBSD OPENBSD)
+@@ -117,4 +83,6 @@ add_core_module(win-capture PLATFORMS WINDOWS)
+ add_core_module(win-dshow PLATFORMS WINDOWS)
+ add_core_module(win-wasapi PLATFORMS WINDOWS)
+ 
++# ScreenLoop build: same core module list as the official Windows build.
++set_property(GLOBAL PROPERTY OBS_MODULES_ENABLED "aja-output-ui;coreaudio-encoder;decklink;decklink-captions;decklink-output-ui;frontend-tools;image-source;nv-filters;obs-ffmpeg;obs-filters;obs-nvenc;obs-outputs;obs-qsv11;obs-text;obs-transitions;obs-vst;obs-webrtc;obs-websocket;obs-x264;rtmp-services;text-freetype2;vlc-video;win-capture;win-dshow;win-wasapi")
+ set_obs_core_modules()

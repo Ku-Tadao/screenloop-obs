@@ -1,0 +1,55 @@
+name: Build OBS
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: OBS version (needs <version>.patch in this repo)
+        default: 33.0.3
+      revision:
+        description: Build number for this OBS version (release tag is <version>-<revision>)
+        default: "1"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    steps:
+      - uses: actions/checkout@v6
+
+      # OBS pins MSVC 14.44, and two plugins need its ATL headers (same step as the official OBS build).
+      - name: Install MSVC 14.44 ATL
+        shell: pwsh
+        run: |
+          $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+          $argList = "modify --installPath `"$vsPath`" --add Microsoft.VisualStudio.Component.VC.14.44.17.14.ATL --quiet --norestart --nocache"
+          $proc = Start-Process -FilePath $installer -ArgumentList $argList -Wait -PassThru
+          if ($proc.ExitCode -notin 0, 3010) { throw "bad exit code: $($proc.ExitCode)" }
+          if (-not (Test-Path "$vsPath\VC\Tools\MSVC\14.44*\atlmfc\include\atlbase.h")) { throw "ATL header not found" }
+
+      - name: Build and package
+        shell: pwsh
+        run: ./build.ps1 -Version '${{ inputs.version }}' -Work "${{ runner.temp }}\obs"
+
+      - name: Publish release and update the catalog
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = '${{ inputs.version }}'
+          $tag = "$version-${{ inputs.revision }}"
+          $zip = "${{ runner.temp }}\obs\OBS-$version.zip"
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          gh release create $tag $zip --title "OBS $version (ScreenLoop build $tag)" --notes "OBS $version built from the official source plus $version.patch. SHA-256: $hash"
+          if ($LASTEXITCODE -ne 0) { throw "release failed" }
+
+          $entry = [ordered]@{ version = $version; isBeta = $false; url = "https://github.com/${{ github.repository }}/releases/download/$tag/OBS-$version.zip"; sha256 = $hash }
+          $catalog = @(Get-Content versions.json -Raw | ConvertFrom-Json | Where-Object { $_.version -ne $version })
+          ConvertTo-Json -InputObject (@($entry) + $catalog) -Depth 5 | Set-Content versions.json
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -am "Catalog: OBS $tag"
+          git push
