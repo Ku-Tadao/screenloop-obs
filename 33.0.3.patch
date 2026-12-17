@@ -252,3 +252,144 @@ index 397b703cc..997b02839 100644
 +# ScreenLoop build: same core module list as the official Windows build.
 +set_property(GLOBAL PROPERTY OBS_MODULES_ENABLED "aja-output-ui;coreaudio-encoder;decklink;decklink-captions;decklink-output-ui;frontend-tools;image-source;nv-filters;obs-ffmpeg;obs-filters;obs-nvenc;obs-outputs;obs-qsv11;obs-text;obs-transitions;obs-vst;obs-webrtc;obs-websocket;obs-x264;rtmp-services;text-freetype2;vlc-video;win-capture;win-dshow;win-wasapi")
  set_obs_core_modules()
+diff --git a/plugins/win-wasapi/win-wasapi.cpp b/plugins/win-wasapi/win-wasapi.cpp
+index bcd6094b8..629162cc5 100644
+--- a/plugins/win-wasapi/win-wasapi.cpp
++++ b/plugins/win-wasapi/win-wasapi.cpp
+@@ -165,6 +165,13 @@ class WASAPISource {
+ 	string executable;
+ 	HWND hwnd = NULL;
+ 	DWORD process_id = 0;
++	// ScreenLoop: "process_id" setting. When set, that process is captured directly instead of the
++	// process of a window, for apps whose sound plays in a windowless process (WebView2 apps).
++	DWORD target_process_id = 0;
++	// The process handle is kept, never reopened by the same pid: once the process exits its pid can
++	// belong to an unrelated process, whose sound must not end up in this source.
++	WinHandle target_process;
++	DWORD target_process_opened = 0;
+ 	const SourceType sourceType;
+ 	std::atomic<bool> useDeviceTiming = false;
+ 	std::atomic<bool> isDefaultDevice = false;
+@@ -260,6 +267,7 @@ class WASAPISource {
+ 		string window_class;
+ 		string title;
+ 		string executable;
++		DWORD target_process_id;
+ 	};
+ 
+ 	UpdateParams BuildUpdateParams(obs_data_t *settings);
+@@ -492,6 +500,7 @@ WASAPISource::UpdateParams WASAPISource::BuildUpdateParams(obs_data_t *settings)
+ 	params.useDeviceTiming = obs_data_get_bool(settings, OPT_USE_DEVICE_TIMING);
+ 	params.isDefaultDevice = _strcmpi(params.device_id.c_str(), "default") == 0;
+ 	params.priority = (window_priority)obs_data_get_int(settings, "priority");
++	params.target_process_id = (DWORD)obs_data_get_int(settings, "process_id");
+ 	params.window_class.clear();
+ 	params.title.clear();
+ 	params.executable.clear();
+@@ -532,6 +541,7 @@ void WASAPISource::UpdateSettings(UpdateParams &&params)
+ 	window_class = std::move(params.window_class);
+ 	title = std::move(params.title);
+ 	executable = std::move(params.executable);
++	target_process_id = params.target_process_id;
+ }
+ 
+ void WASAPISource::LogSettings()
+@@ -542,9 +552,10 @@ void WASAPISource::LogSettings()
+ 		     "\texecutable: %s\n"
+ 		     "\ttitle: %s\n"
+ 		     "\tclass: %s\n"
+-		     "\tpriority: %d",
++		     "\tpriority: %d\n"
++		     "\tprocess id: %lu",
+ 		     obs_source_get_name(source), executable.c_str(), title.c_str(), window_class.c_str(),
+-		     (int)priority);
++		     (int)priority, (unsigned long)target_process_id);
+ 	} else {
+ 		blog(LOG_INFO,
+ 		     "[win-wasapi: '%s'] update settings:\n"
+@@ -560,7 +571,8 @@ void WASAPISource::Update(obs_data_t *settings)
+ 
+ 	const bool restart = (sourceType == SourceType::ProcessOutput)
+ 				     ? ((priority != params.priority) || (window_class != params.window_class) ||
+-					(title != params.title) || (executable != params.executable))
++					(title != params.title) || (executable != params.executable) ||
++					(target_process_id != params.target_process_id))
+ 				     : (device_id.compare(params.device_id) != 0);
+ 
+ 	UpdateSettings(std::move(params));
+@@ -577,7 +589,8 @@ void WASAPISource::OnWindowChanged(obs_data_t *settings)
+ 
+ 	const bool restart = (sourceType == SourceType::ProcessOutput)
+ 				     ? ((priority != params.priority) || (window_class != params.window_class) ||
+-					(title != params.title) || (executable != params.executable))
++					(title != params.title) || (executable != params.executable) ||
++					(target_process_id != params.target_process_id))
+ 				     : (device_id.compare(params.device_id) != 0);
+ 
+ 	UpdateSettings(std::move(params));
+@@ -857,19 +870,31 @@ void WASAPISource::Initialize()
+ 	if (sourceType == SourceType::ProcessOutput) {
+ 		device_name = "[VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK]";
+ 
+-		hwnd = ms_find_window(INCLUDE_MINIMIZED, priority, window_class.c_str(), title.c_str(),
+-				      executable.c_str());
+-		if (!hwnd) {
+-			throw "Failed to find window";
+-		}
+-
+-		DWORD dwProcessId = 0;
+-		if (!GetWindowThreadProcessId(hwnd, &dwProcessId)) {
++		if (target_process_id) {
+ 			hwnd = NULL;
+-			throw "Failed to get process id of window";
+-		}
++			if (target_process_opened != target_process_id) {
++				target_process = OpenProcess(SYNCHRONIZE, FALSE, target_process_id);
++				target_process_opened = target_process_id;
++			}
++			if (!target_process.Valid() || WaitForSingleObject(target_process, 0) != WAIT_TIMEOUT) {
++				throw "Process has exited";
++			}
++			process_id = target_process_id;
++		} else {
++			hwnd = ms_find_window(INCLUDE_MINIMIZED, priority, window_class.c_str(), title.c_str(),
++					      executable.c_str());
++			if (!hwnd) {
++				throw "Failed to find window";
++			}
++
++			DWORD dwProcessId = 0;
++			if (!GetWindowThreadProcessId(hwnd, &dwProcessId)) {
++				hwnd = NULL;
++				throw "Failed to get process id of window";
++			}
+ 
+-		process_id = dwProcessId;
++			process_id = dwProcessId;
++		}
+ 	} else {
+ 		device = InitDevice(enumerator, isDefaultDevice, sourceType, device_id);
+ 
+@@ -907,7 +932,7 @@ void WASAPISource::Initialize()
+ 	blog(LOG_INFO, "WASAPI: Device '%s' [%" PRIu32 " Hz] initialized (source: %s)", device_name.c_str(), sampleRate,
+ 	     obs_source_get_name(source));
+ 
+-	if (sourceType == SourceType::ProcessOutput && !hooked) {
++	if (sourceType == SourceType::ProcessOutput && !hooked && hwnd) {
+ 		hooked = true;
+ 
+ 		signal_handler_t *sh = obs_source_get_signal_handler(source);
+@@ -1002,7 +1027,12 @@ bool WASAPISource::ProcessCaptureData()
+ 	UINT captureSize = 0;
+ 
+ 	while (true) {
+-		if ((sourceType == SourceType::ProcessOutput) && !IsWindow(hwnd)) {
++		if ((sourceType == SourceType::ProcessOutput) && target_process_id) {
++			if (WaitForSingleObject(target_process, 0) != WAIT_TIMEOUT) {
++				blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData] process exited");
++				return false;
++			}
++		} else if ((sourceType == SourceType::ProcessOutput) && !IsWindow(hwnd)) {
+ 			blog(LOG_WARNING, "[WASAPISource::ProcessCaptureData] window disappeared");
+ 			return false;
+ 		}

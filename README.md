@@ -7,6 +7,9 @@ with one patch file per OBS version (`33.0.3.patch`). The patch:
 
 - raises the audio track limit from 6 to 24, so ScreenLoop can record every app on its own track
   (`MAX_AUDIO_MIXES`, `MAX_OUTPUT_AUDIO_ENCODERS`, and the default track mask of a new source);
+- adds a `process_id` setting to the application audio capture source, so ScreenLoop can record an
+  app whose sound plays in a process without a window (a WebView2 app plays from a hidden
+  grandchild process that capturing the app's window does not include);
 - adds four `libobs` fixes by Segergren for encoder failures and graphics tasks during video resets;
 - leaves out the plugins that need Qt, the browser, or capture card SDKs.
 
