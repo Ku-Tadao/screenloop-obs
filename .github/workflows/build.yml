@@ -43,7 +43,7 @@ jobs:
           $tag = "$version-${{ inputs.revision }}"
           $zip = "${{ runner.temp }}\obs\OBS-$version.zip"
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          gh release create $tag $zip --title "OBS $version (ScreenLoop build $tag)" --notes "OBS $version built from the official source plus $version.patch. SHA-256: $hash"
+          gh release create $tag $zip --target ${{ github.sha }} --title "OBS $version (ScreenLoop build $tag)" --notes "OBS $version built from the official source plus $version.patch. SHA-256: $hash"
           if ($LASTEXITCODE -ne 0) { throw "release failed" }
 
           $entry = [ordered]@{ version = $version; isBeta = $false; url = "https://github.com/${{ github.repository }}/releases/download/$tag/OBS-$version.zip"; sha256 = $hash }
