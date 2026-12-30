@@ -10,6 +10,11 @@ with one patch file per OBS version (`33.0.3.patch`). The patch:
 - adds a `process_id` setting to the application audio capture source, so ScreenLoop can record an
   app whose sound plays in a process without a window (a WebView2 app plays from a hidden
   grandchild process that capturing the app's window does not include);
+- saves CPU while recording: the graphics thread sleeps until just before the next frame instead of
+  spinning, and the AAC encoder repeats its last packet for a track that stays silent, which is most of
+  the 24;
+- gets the picture back in well under a second after Windows briefly takes the screen away (an admin
+  prompt, Ctrl+Alt+Del, a resolution change), where OBS waits three seconds;
 - adds four `libobs` fixes by Segergren for encoder failures and graphics tasks during video resets;
 - leaves out the plugins that need Qt, the browser, or capture card SDKs.
 

@@ -180,6 +180,37 @@ index 0058e0c80..04817595b 100644
  	obs_free_hotkeys();
  	obs_free_graphics();
  	proc_handler_destroy(obs->procs);
+diff --git a/libobs/util/platform-windows.c b/libobs/util/platform-windows.c
+index df4efb784..73bb2b208 100644
+--- a/libobs/util/platform-windows.c
++++ b/libobs/util/platform-windows.c
+@@ -345,9 +345,23 @@ bool os_sleepto_ns(uint64_t time_target)
+ 
+ 	const bool stall = count.QuadPart < count_target;
+ 	if (stall) {
+-		const DWORD milliseconds = (DWORD)(((count_target - count.QuadPart) * 1000.0) / freq);
+-		if (milliseconds > 1)
+-			Sleep(milliseconds - 1);
++		/* ScreenLoop: wake 0.5 ms early instead of up to 2 ms. The rest is a busy wait,
++		 * which at 60 fps cost more CPU than all other work of the graphics thread. */
++		const LONGLONG wait_100ns = (LONGLONG)(((count_target - count.QuadPart) * 10000000.0) / freq) - 5000;
++		HANDLE timer = NULL;
++		if (wait_100ns > 0)
++			timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++						       TIMER_ALL_ACCESS);
++		if (timer) {
++			const LARGE_INTEGER due = {.QuadPart = -wait_100ns};
++			if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE))
++				WaitForSingleObject(timer, INFINITE);
++			CloseHandle(timer);
++		} else {
++			const DWORD milliseconds = (DWORD)(((count_target - count.QuadPart) * 1000.0) / freq);
++			if (milliseconds > 1)
++				Sleep(milliseconds - 1);
++		}
+ 
+ 		for (;;) {
+ 			QueryPerformanceCounter(&count);
 diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
 index 397b703cc..997b02839 100644
 --- a/plugins/CMakeLists.txt
@@ -252,6 +283,128 @@ index 397b703cc..997b02839 100644
 +# ScreenLoop build: same core module list as the official Windows build.
 +set_property(GLOBAL PROPERTY OBS_MODULES_ENABLED "aja-output-ui;coreaudio-encoder;decklink;decklink-captions;decklink-output-ui;frontend-tools;image-source;nv-filters;obs-ffmpeg;obs-filters;obs-nvenc;obs-outputs;obs-qsv11;obs-text;obs-transitions;obs-vst;obs-webrtc;obs-websocket;obs-x264;rtmp-services;text-freetype2;vlc-video;win-capture;win-dshow;win-wasapi")
  set_obs_core_modules()
+diff --git a/plugins/obs-ffmpeg/obs-ffmpeg-audio-encoders.c b/plugins/obs-ffmpeg/obs-ffmpeg-audio-encoders.c
+index 03f1ad77d..9a0fc700f 100644
+--- a/plugins/obs-ffmpeg/obs-ffmpeg-audio-encoders.c
++++ b/plugins/obs-ffmpeg/obs-ffmpeg-audio-encoders.c
+@@ -53,6 +53,11 @@ struct enc_encoder {
+ 
+ 	int frame_size; /* pretty much always 1024 for AAC */
+ 	int frame_size_bytes;
++
++	/* ScreenLoop: see enc_encode */
++	int silent_frames;
++	int64_t skipped_samples;
++	int64_t last_pts;
+ };
+ 
+ static const char *aac_getname(void *unused)
+@@ -348,8 +353,8 @@ static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bo
+ 	int channels;
+ 
+ 	enc->aframe->nb_samples = enc->frame_size;
+-	enc->aframe->pts =
+-		av_rescale_q(enc->total_samples, (AVRational){1, enc->context->sample_rate}, enc->context->time_base);
++	enc->aframe->pts = av_rescale_q(enc->total_samples - enc->skipped_samples,
++					(AVRational){1, enc->context->sample_rate}, enc->context->time_base);
+ 	enc->aframe->ch_layout = enc->context->ch_layout;
+ 	channels = enc->context->ch_layout.nb_channels;
+ 	ret = avcodec_fill_audio_frame(enc->aframe, channels, enc->context->sample_fmt, enc->samples[0],
+@@ -381,8 +386,9 @@ static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bo
+ 	da_resize(enc->packet_buffer, 0);
+ 	da_push_back_array(enc->packet_buffer, avpacket.data, avpacket.size);
+ 
+-	packet->pts = rescale_ts(avpacket.pts, enc->context, time_base);
+-	packet->dts = rescale_ts(avpacket.dts, enc->context, time_base);
++	packet->pts = rescale_ts(avpacket.pts, enc->context, time_base) + enc->skipped_samples;
++	packet->dts = rescale_ts(avpacket.dts, enc->context, time_base) + enc->skipped_samples;
++	enc->last_pts = packet->pts;
+ 	packet->data = enc->packet_buffer.array;
+ 	packet->size = avpacket.size;
+ 	packet->type = OBS_ENCODER_AUDIO;
+@@ -393,6 +399,18 @@ static bool do_encode(struct enc_encoder *enc, struct encoder_packet *packet, bo
+ 	return true;
+ }
+ 
++#define SETTLED_SILENT_FRAMES 200
++
++static bool frame_is_silent(const struct enc_encoder *enc)
++{
++	for (size_t i = 0; i < enc->audio_planes; i++) {
++		const uint8_t *samples = enc->samples[i];
++		if (samples[0] || memcmp(samples, samples + 1, enc->frame_size_bytes - 1) != 0)
++			return false;
++	}
++	return true;
++}
++
+ static bool enc_encode(void *data, struct encoder_frame *frame, struct encoder_packet *packet, bool *received_packet)
+ {
+ 	struct enc_encoder *enc = data;
+@@ -400,6 +418,30 @@ static bool enc_encode(void *data, struct encoder_frame *frame, struct encoder_p
+ 	for (size_t i = 0; i < enc->audio_planes; i++)
+ 		memcpy(enc->samples[i], frame->data[i], enc->frame_size_bytes);
+ 
++	/* ScreenLoop: most tracks wait for an app and carry pure silence, for which the AAC encoder returns
++	 * the same packet over and over. Once it has settled (within 200 frames), repeat that packet and leave
++	 * the encoder alone; all its state is silence, so it carries on as if it had encoded every frame. */
++	if (enc->codec->id != AV_CODEC_ID_AAC || !frame_is_silent(enc)) {
++		enc->silent_frames = 0;
++	} else if (enc->silent_frames < SETTLED_SILENT_FRAMES) {
++		enc->silent_frames++;
++	} else if (enc->packet_buffer.num) {
++		enc->total_samples += enc->frame_size;
++		enc->skipped_samples += enc->frame_size;
++		enc->last_pts += enc->frame_size;
++
++		packet->pts = enc->last_pts;
++		packet->dts = enc->last_pts;
++		packet->data = enc->packet_buffer.array;
++		packet->size = enc->packet_buffer.num;
++		packet->type = OBS_ENCODER_AUDIO;
++		packet->keyframe = true;
++		packet->timebase_num = 1;
++		packet->timebase_den = (int32_t)enc->context->sample_rate;
++		*received_packet = true;
++		return true;
++	}
++
+ 	return do_encode(enc, packet, received_packet);
+ }
+ 
+diff --git a/plugins/win-capture/duplicator-monitor-capture.c b/plugins/win-capture/duplicator-monitor-capture.c
+index 69fb3fe..2e5276a 100644
+--- a/plugins/win-capture/duplicator-monitor-capture.c
++++ b/plugins/win-capture/duplicator-monitor-capture.c
+@@ -91,6 +91,7 @@ struct duplicator_capture {
+ 	uint32_t height;
+ 	gs_duplicator_t *duplicator;
+ 	float reset_timeout;
++	float lost_time;
+ 	struct cursor_data cursor_data;
+ 
+ 	void *winrt_module;
+@@ -557,8 +558,11 @@ static void duplicator_capture_tick(void *data, float seconds)
+ 
+ 		if (!capture->duplicator) {
+ 			capture->reset_timeout += seconds;
++			capture->lost_time += seconds;
+ 
+-			if (capture->reset_timeout >= RESET_INTERVAL_SEC) {
++			/* Admin prompts and games that change the resolution take the
++			 * screen away for a moment: try often at first. */
++			if (capture->reset_timeout >= fminf(RESET_INTERVAL_SEC, 0.25f + capture->lost_time * 0.1f)) {
+ 				if (!capture->handle)
+ 					update_monitor_handle(capture);
+ 
+@@ -591,6 +595,7 @@ static void duplicator_capture_tick(void *data, float seconds)
+ 
+ 			} else if (capture->width == 0) {
+ 				reset_capture_data(capture);
++				capture->lost_time = 0.0f;
+ 			}
+ 		}
+ 	}
 diff --git a/plugins/win-wasapi/win-wasapi.cpp b/plugins/win-wasapi/win-wasapi.cpp
 index bcd6094b8..629162cc5 100644
 --- a/plugins/win-wasapi/win-wasapi.cpp
