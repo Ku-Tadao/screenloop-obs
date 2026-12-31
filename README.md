@@ -18,6 +18,9 @@ with one patch file per OBS version (`33.0.3.patch`). The patch:
 - adds four `libobs` fixes by Segergren for encoder failures and graphics tasks during video resets;
 - leaves out the plugins that need Qt, the browser, or capture card SDKs.
 
+The package includes the Visual C++ runtime files OBS needs, so it does not depend on the version
+installed in Windows.
+
 The build reports its version as `<version>-screenloop`. ScreenLoop uses that label to know the
 24-track limit is available.
 

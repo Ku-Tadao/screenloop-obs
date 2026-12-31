@@ -41,6 +41,14 @@ foreach ($name in 'avcodec-*', 'avdevice-*', 'avfilter-*', 'avformat-*', 'avutil
     Copy-Item $dll $out
 }
 
+# The C++ runtime the build needs. The copy in Windows can be missing or older than the compiler,
+# and an older one crashes OBS while it loads its plugins.
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -prerelease -products * -property installationPath
+$crt = Get-Item "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" |
+    Sort-Object { (Get-Item "$_\msvcp140.dll").VersionInfo.FileVersionRaw } | Select-Object -Last 1
+if (-not $crt -or (Get-Item "$crt\msvcp140.dll").VersionInfo.FileVersionRaw -lt [version]'14.44') { throw 'No C++ runtime 14.44 or newer to package' }
+foreach ($name in 'msvcp140', 'vcruntime140', 'vcruntime140_1') { Copy-Item "$crt\$name.dll" $out }
+
 $license = New-Item -ItemType Directory "$out/data/obs-studio/license" -Force
 Copy-Item "$src/COPYING" "$license/gplv2.txt"
 
